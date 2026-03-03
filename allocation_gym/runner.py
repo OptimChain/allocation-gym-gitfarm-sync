@@ -25,6 +25,7 @@ from allocation_gym.config import BacktestConfig
 from allocation_gym.strategies.momentum import MomentumStrategy
 from allocation_gym.strategies.mean_reversion import MeanReversionStrategy
 from allocation_gym.strategies.variance_kelly import VarianceKellyStrategy
+from allocation_gym.strategies.momentum_options import MomentumOptionsStrategy
 from allocation_gym.sizers.kelly import KellySizer
 from allocation_gym.analyzers.performance import PerformanceAnalyzer
 from allocation_gym.credentials import get_alpaca_keys
@@ -34,6 +35,7 @@ STRATEGY_MAP = {
     "momentum": MomentumStrategy,
     "mean_reversion": MeanReversionStrategy,
     "variance_kelly": VarianceKellyStrategy,
+    "momentum_options": MomentumOptionsStrategy,
 }
 
 CRYPTO_SYMBOLS = {"BTC/USD", "ETH/USD", "LTC/USD", "DOGE/USD", "AVAX/USD", "SOL/USD"}
@@ -165,9 +167,21 @@ def build_cerebro(args, config: BacktestConfig) -> bt.Cerebro:
         strategy_params["expected_returns"] = exp_ret
         strategy_params["min_weights"] = _parse_min_weights(args.min_weight)
 
+    if args.strategy == "momentum_options":
+        # Expects exactly 2 symbols: BTC signal + IWN instrument
+        if len(args.symbols) != 2:
+            raise ValueError(
+                "momentum_options requires exactly 2 symbols: "
+                "first=BTC (signal), second=IWN (instrument). "
+                "Example: --symbols BTC/USD IWN"
+            )
+        btc_sym = args.symbols[0]
+        strategy_params["btc_trading_days"] = 365 if _is_crypto(btc_sym) else 252
+        strategy_params["iwn_trading_days"] = 252
+
     cerebro.addstrategy(strategy_cls, **strategy_params)
 
-    if args.strategy != "variance_kelly":
+    if args.strategy not in ("variance_kelly", "momentum_options"):
         cerebro.addsizer(
             KellySizer,
             kelly_fraction=config.kelly_fraction,
