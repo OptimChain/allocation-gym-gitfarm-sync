@@ -28,6 +28,7 @@ from allocation_gym.strategies.variance_kelly import VarianceKellyStrategy
 from allocation_gym.sizers.kelly import KellySizer
 from allocation_gym.analyzers.performance import PerformanceAnalyzer
 from allocation_gym.credentials import get_alpaca_keys
+from allocation_gym.preflight import run_preflight, print_preflight
 
 
 STRATEGY_MAP = {
@@ -43,8 +44,8 @@ def _is_crypto(symbol):
     return symbol.upper() in CRYPTO_SYMBOLS or "/USD" in symbol.upper()
 
 
-def _load_alpaca_crypto(symbol, start, end, api_key, secret_key):
-    """Fetch historical crypto bars from Alpaca."""
+def _load_alpaca_crypto_df(symbol, start, end, api_key, secret_key):
+    """Fetch historical crypto bars from Alpaca as a DataFrame."""
     import pandas as pd
     from alpaca.data.historical import CryptoHistoricalDataClient
     from alpaca.data.requests import CryptoBarsRequest
@@ -71,12 +72,11 @@ def _load_alpaca_crypto(symbol, start, end, api_key, secret_key):
         "open": "Open", "high": "High", "low": "Low",
         "close": "Close", "volume": "Volume",
     })
-    df = df[["Open", "High", "Low", "Close", "Volume"]]
-    return bt.feeds.PandasData(dataname=df)
+    return df[["Open", "High", "Low", "Close", "Volume"]]
 
 
-def _load_alpaca_stock(symbol, start, end, api_key, secret_key):
-    """Fetch historical stock bars from Alpaca."""
+def _load_alpaca_stock_df(symbol, start, end, api_key, secret_key):
+    """Fetch historical stock bars from Alpaca as a DataFrame."""
     import pandas as pd
     from alpaca.data.historical import StockHistoricalDataClient
     from alpaca.data.requests import StockBarsRequest
@@ -103,18 +103,17 @@ def _load_alpaca_stock(symbol, start, end, api_key, secret_key):
         "open": "Open", "high": "High", "low": "Low",
         "close": "Close", "volume": "Volume",
     })
-    df = df[["Open", "High", "Low", "Close", "Volume"]]
-    return bt.feeds.PandasData(dataname=df)
+    return df[["Open", "High", "Low", "Close", "Volume"]]
 
 
-def _load_alpaca_data(symbol, start, end, api_key, secret_key):
+def _load_alpaca_df(symbol, start, end, api_key, secret_key):
     if _is_crypto(symbol):
-        return _load_alpaca_crypto(symbol, start, end, api_key, secret_key)
-    return _load_alpaca_stock(symbol, start, end, api_key, secret_key)
+        return _load_alpaca_crypto_df(symbol, start, end, api_key, secret_key)
+    return _load_alpaca_stock_df(symbol, start, end, api_key, secret_key)
 
 
-def _load_yfinance_data(symbol, start, end):
-    """Fetch data from Yahoo Finance."""
+def _load_yfinance_df(symbol, start, end):
+    """Fetch data from Yahoo Finance as a DataFrame."""
     import yfinance as yf
 
     df = yf.download(symbol, start=start, end=end, auto_adjust=True, progress=False)
@@ -122,6 +121,11 @@ def _load_yfinance_data(symbol, start, end):
         raise ValueError(f"No data returned for {symbol} from Yahoo Finance")
     if hasattr(df.columns, 'levels') and len(df.columns.levels) > 1:
         df.columns = df.columns.droplevel(1)
+    return df
+
+
+def _df_to_feed(df):
+    """Convert an OHLCV DataFrame to a Backtrader data feed."""
     return bt.feeds.PandasData(dataname=df)
 
 
@@ -136,17 +140,20 @@ def _parse_min_weights(raw):
     return weights
 
 
-def build_cerebro(args, config: BacktestConfig) -> bt.Cerebro:
+def build_cerebro(args, config: BacktestConfig, dataframes: dict | None = None) -> bt.Cerebro:
     cerebro = bt.Cerebro()
 
-    api_key, secret_key = get_alpaca_keys()
-
-    for symbol in args.symbols:
-        if args.data_source == "alpaca" and api_key and secret_key:
-            data = _load_alpaca_data(symbol, args.start, args.end, api_key, secret_key)
-        else:
-            data = _load_yfinance_data(symbol, args.start, args.end)
-        cerebro.adddata(data, name=symbol)
+    if dataframes:
+        for symbol in args.symbols:
+            cerebro.adddata(_df_to_feed(dataframes[symbol]), name=symbol)
+    else:
+        api_key, secret_key = get_alpaca_keys()
+        for symbol in args.symbols:
+            if args.data_source == "alpaca" and api_key and secret_key:
+                df = _load_alpaca_df(symbol, args.start, args.end, api_key, secret_key)
+            else:
+                df = _load_yfinance_df(symbol, args.start, args.end)
+            cerebro.adddata(_df_to_feed(df), name=symbol)
 
     strategy_cls = STRATEGY_MAP[args.strategy]
     strategy_params = {
@@ -289,7 +296,32 @@ def run(args=None):
     print(f"\nLoading data for {args.symbols} ({args.data_source})...")
     if min_weights:
         print(f"  Min weight constraints: {min_weights}")
-    cerebro = build_cerebro(args, config)
+
+    # --- Load data as DataFrames ---
+    raw_dfs = {}
+    api_key, secret_key = get_alpaca_keys()
+    for symbol in args.symbols:
+        if args.data_source == "alpaca" and api_key and secret_key:
+            raw_dfs[symbol] = _load_alpaca_df(symbol, args.start, args.end, api_key, secret_key)
+        else:
+            raw_dfs[symbol] = _load_yfinance_df(symbol, args.start, args.end)
+
+    # --- Pre-run checks & pre-market calibrations ---
+    preflight = run_preflight(
+        dataframes=raw_dfs,
+        config=config,
+        symbols=args.symbols,
+        min_weights=min_weights,
+        start=args.start,
+        end=args.end,
+    )
+    print_preflight(preflight)
+
+    if not preflight.passed:
+        print("Aborting: pre-run checks found critical errors.")
+        return None
+
+    cerebro = build_cerebro(args, config, dataframes=raw_dfs)
 
     print(f"Running {args.strategy} backtest...")
     results = cerebro.run()
